@@ -42,10 +42,15 @@ app.use(bodyParser.urlencoded({ limit: "1mb", extended: true }));
 // ทุกเส้นทาง /api ต้องเข้าสู่ระบบ (ยกเว้น /api/login, /api/app-mode) และผ่านนโยบายสิทธิ์
 app.use('/api', auditLog, authenticate, authorize);
 
+// โฟลเดอร์เก็บรูปที่อัปโหลด: อิงตำแหน่งไฟล์ server.js (ไม่ขึ้นกับโฟลเดอร์ที่สั่งรัน)
+// ใช้ทั้งตอนบันทึก (multer) และตอนแสดงผล (/uploads) ให้เป็นที่เดียวกันเสมอ
+const UPLOAD_DIR = require('path').join(__dirname, 'uploads');
+require('fs').mkdirSync(UPLOAD_DIR, { recursive: true });
+
 // กำหนดการจัดเก็บไฟล์โดยใช้ multer
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
-    cb(null, 'uploads/'); // กำหนดโฟลเดอร์เก็บไฟล์
+    cb(null, UPLOAD_DIR);
   },
   filename: function (req, file, cb) {
     // ไม่ใช้ชื่อไฟล์จากผู้ใช้ (ป้องกัน path traversal / ชื่อไฟล์แปลก) ใช้ timestamp + สุ่ม + นามสกุลที่อนุญาต
@@ -87,6 +92,11 @@ async function ensureAssetAccess(req, res, mainAssetId) {
 
 // ลบไฟล์ที่ multer บันทึกไว้แล้ว เมื่อคำขอนั้นบันทึกข้อมูลไม่สำเร็จ
 const fs = require('fs');
+function deleteStoredUpload(filename) {
+  if (!filename) return;
+  fs.unlink(require('path').join(UPLOAD_DIR, require('path').basename(String(filename))), () => {});
+}
+
 function removeUploadedFiles(req) {
   const files = req.file ? [req.file] : Object.values(req.files || {}).flat();
   files.forEach((f) => fs.unlink(f.path, () => {}));
@@ -404,7 +414,7 @@ app.get('/api/fiscal-years', async (req, res) => {
 
 
 const path = require('path');  // เพิ่มบรรทัดนี้
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use('/uploads', express.static(UPLOAD_DIR));
 app.get("/api/mainasset/:id", async (req, res) => {
   try {
     const encodedId = req.params.id;
@@ -425,7 +435,7 @@ app.get("/api/mainasset/:id", async (req, res) => {
       return res.status(403).json({ message: "คุณไม่มีสิทธิ์เข้าถึงข้อมูลของภาควิชา/หน่วยงานอื่น" });
     }
 
-    const subAssetQuery = `SELECT * FROM public.subasset WHERE main_asset_id = $1`;
+    const subAssetQuery = `SELECT * FROM public.subasset WHERE main_asset_id = $1 ORDER BY sub_asset_id`;
     const subAssetResult = await pool.query(subAssetQuery, [id]);
 
     res.json({
@@ -638,15 +648,31 @@ app.put('/api/mainasset/:id', async (req, res) => {
     image5,
     quantity,
   } = req.body;
-  // ใช้รหัสจาก URL เท่านั้น (ไม่เชื่อ main_asset_id ใน body)
+  // ตรวจสิทธิ์จากรหัสเดิมใน URL เสมอ; main_asset_id ใน body = รหัสใหม่ (ถ้าต้องการเปลี่ยน)
   const assetId = decodeURIComponent(req.params.id);
+  const newId = String(main_asset_id ?? assetId).trim();
 
+  if (!newId) {
+    return res.status(400).json({ error: 'กรุณากรอกรหัสทรัพย์สิน' });
+  }
+  if (newId.length > 100) {
+    return res.status(400).json({ error: 'รหัสทรัพย์สินยาวเกินไป' });
+  }
   if (!(await ensureAssetAccess(req, res, assetId))) return;
   if (!canAccessDepartment(req.user, department_id)) {
     return res.status(403).json({ error: 'ไม่สามารถย้ายครุภัณฑ์ไปภาควิชา/หน่วยงานอื่นได้' });
   }
+  const renaming = newId !== assetId;
+  if (renaming) {
+    const dup = await pool.query('SELECT 1 FROM mainasset WHERE main_asset_id = $1', [newId]);
+    if (dup.rowCount > 0) {
+      return res.status(409).json({ error: `รหัสทรัพย์สิน ${newId} มีอยู่แล้ว` });
+    }
+  }
 
+  const client = await pool.connect();
   try {
+    await client.query('BEGIN');
     // สร้างคำสั่ง SQL สำหรับการอัปเดตข้อมูล
     const query = `
       UPDATE mainasset SET
@@ -655,7 +681,7 @@ app.put('/api/mainasset/:id', async (req, res) => {
         fiscal_year = $3,
         date_received = $4,
         budget_limit = $5,
-        averange_price = $6,
+        averange_price = COALESCE($6, averange_price),
         budget_type = $7,
         asset_type = $8,
         location_use = $9,
@@ -668,7 +694,8 @@ app.put('/api/mainasset/:id', async (req, res) => {
         image3 = $16,
         image4 = $17,
         image5 = $18,
-        quantity = $20
+        quantity = $20,
+        main_asset_id = $21
       WHERE main_asset_id = $19
     `;
     const values = [
@@ -692,21 +719,33 @@ app.put('/api/mainasset/:id', async (req, res) => {
       image5 || null,
       assetId,
       quantity === '' || quantity == null ? null : parseInt(quantity, 10),
+      newId,
     ];
 
-    // เรียกใช้คำสั่ง SQL
-    const result = await pool.query(query, values);
-
-    if (result.rowCount > 0) {
-      // ส่งคำตอบกลับเมื่ออัปเดตสำเร็จ
-      res.status(200).json({ message: 'อัปเดตข้อมูลครุภัณฑ์สำเร็จ' });
-    } else {
-      // ถ้าไม่พบข้อมูลที่ต้องการอัปเดต
-      res.status(404).json({ message: 'ไม่พบข้อมูลครุภัณฑ์ที่ต้องการอัปเดต' });
+    // subasset ตามไปเอง (FK ON UPDATE CASCADE), assetcurriculum ไม่มี FK -> อัปเดตเอง
+    const result = await client.query(query, values);
+    if (result.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ message: 'ไม่พบข้อมูลครุภัณฑ์ที่ต้องการอัปเดต' });
     }
+    if (renaming) {
+      await client.query(
+        'UPDATE assetcurriculum SET main_asset_id = $1 WHERE main_asset_id = $2',
+        [newId, assetId]
+      );
+    }
+    await client.query('COMMIT');
+
+    res.status(200).json({ message: 'อัปเดตข้อมูลครุภัณฑ์สำเร็จ', main_asset_id: newId });
   } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
     console.error('เกิดข้อผิดพลาดในการอัปเดตข้อมูล:', error);
+    if (error.code === '23505') {
+      return res.status(409).json({ error: `รหัสทรัพย์สิน ${newId} มีอยู่แล้ว` });
+    }
     res.status(500).json({ error: 'เกิดข้อผิดพลาดในการอัปเดตข้อมูล' });
+  } finally {
+    client.release();
   }
 });
 
@@ -819,7 +858,7 @@ app.get('/api/subasset/:mainAssetId', async (req, res) => {
   if (!(await ensureAssetAccess(req, res, mainAssetId))) return;
   try {
     const result = await pool.query(
-      'SELECT * FROM subasset WHERE main_asset_id = $1',
+      'SELECT * FROM subasset WHERE main_asset_id = $1 ORDER BY sub_asset_id',
       [mainAssetId]
     );
     res.json(result.rows);
@@ -845,14 +884,70 @@ app.delete('/api/subasset/:id', async (req, res) => {
   if (!id) return res.status(400).json({ error: 'Invalid sub_asset_id' });
   if (!(await ensureSubAssetAccess(req, res, id))) return;
   try {
-    const result = await pool.query('DELETE FROM public."subasset" WHERE sub_asset_id = $1', [id]);
+    const result = await pool.query(
+      'DELETE FROM public."subasset" WHERE sub_asset_id = $1 RETURNING image1, image2', [id]
+    );
     if(result.rowCount === 0){
       return res.status(404).json({ error: 'Sub asset not found' });
     }
+    deleteStoredUpload(result.rows[0].image1);
+    deleteStoredUpload(result.rows[0].image2);
     res.status(200).json({ message: 'Sub asset deleted successfully' });
   } catch (error) {
     console.error("Error deleting sub asset:", error);
     res.status(500).json({ error: 'Error deleting sub asset' });
+  }
+});
+
+// รูปภาพพัสดุย่อย 2 ช่อง: slot 1 -> image1, slot 2 -> image2
+const SUB_IMAGE_COLUMNS = { 1: 'image1', 2: 'image2' };
+
+// อัปโหลด/แทนที่รูปพัสดุย่อย (multipart: image, slot)
+app.post('/api/subasset/:id/image', upload.single('image'), async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const column = SUB_IMAGE_COLUMNS[Number(req.body.slot)];
+
+  if (!req.file) {
+    return res.status(400).json({ error: 'กรุณาเลือกไฟล์รูปภาพ' });
+  }
+  if (!id || !column) {
+    removeUploadedFiles(req);
+    return res.status(400).json({ error: 'ตำแหน่งรูปภาพไม่ถูกต้อง (slot 1 หรือ 2)' });
+  }
+  if (!(await ensureSubAssetAccess(req, res, id))) {
+    removeUploadedFiles(req);
+    return;
+  }
+
+  try {
+    const old = await pool.query(`SELECT ${column} AS f FROM subasset WHERE sub_asset_id = $1`, [id]);
+    await pool.query(`UPDATE subasset SET ${column} = $1 WHERE sub_asset_id = $2`, [req.file.filename, id]);
+    deleteStoredUpload(old.rows[0]?.f); // ลบรูปเดิมที่ถูกแทนที่
+    res.json({ filename: req.file.filename, column });
+  } catch (err) {
+    removeUploadedFiles(req);
+    console.error('Error uploading sub asset image:', err);
+    res.status(500).json({ error: 'อัปโหลดรูปภาพไม่สำเร็จ' });
+  }
+});
+
+// ลบรูปพัสดุย่อย
+app.delete('/api/subasset/:id/image/:slot', async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  const column = SUB_IMAGE_COLUMNS[Number(req.params.slot)];
+  if (!id || !column) {
+    return res.status(400).json({ error: 'ตำแหน่งรูปภาพไม่ถูกต้อง (slot 1 หรือ 2)' });
+  }
+  if (!(await ensureSubAssetAccess(req, res, id))) return;
+
+  try {
+    const old = await pool.query(`SELECT ${column} AS f FROM subasset WHERE sub_asset_id = $1`, [id]);
+    await pool.query(`UPDATE subasset SET ${column} = NULL WHERE sub_asset_id = $1`, [id]);
+    deleteStoredUpload(old.rows[0]?.f);
+    res.json({ message: 'ลบรูปภาพแล้ว', column });
+  } catch (err) {
+    console.error('Error removing sub asset image:', err);
+    res.status(500).json({ error: 'ลบรูปภาพไม่สำเร็จ' });
   }
 });
 
